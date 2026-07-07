@@ -1185,6 +1185,53 @@ function shouldUseFineGrainedToolStreamingBeta(model: Model<"anthropic-messages"
 	return !!context.tools?.length && !getAnthropicCompat(model).supportsEagerToolInputStreaming;
 }
 
+/**
+ * Recursively transform a JSON Schema object to use `additionalProperties` instead
+ * of `patternProperties` where possible. Many Anthropic-compatible models (MiniMax,
+ * Claude Haiku, etc.) handle `additionalProperties: true` correctly but mis-handle
+ * `patternProperties` regex patterns — producing empty objects `{}` for parameters
+ * defined as `Record<string, unknown>`.
+ *
+ * This transforms `{type:"object", patternProperties:{"^.*$":{}}}` into
+ * `{type:"object", additionalProperties: true}`. Non-object types and schemas
+ * that already have explicit `properties` are left unchanged.
+ */
+/** @internal Exported for testability. */
+export function normalizeSchemaForAnthropic(schema: unknown): unknown {
+	if (typeof schema !== "object" || schema === null || Array.isArray(schema)) {
+		return schema;
+	}
+	const obj = schema as Record<string, unknown>;
+
+	// Only transform object schemas that have patternProperties but no named properties.
+	// When both exist, named properties take precedence — keep patternProperties.
+	if (obj.type === "object" && obj.patternProperties != null && obj.properties == null) {
+		const { patternProperties: _, type, ...rest } = obj;
+		return { type, additionalProperties: true, ...rest };
+	}
+
+	// Recurse into properties, items, additionalProperties, etc.
+	const result: Record<string, unknown> = {};
+	for (const key of Object.keys(obj)) {
+		const value = obj[key];
+		if (key === "properties" && typeof value === "object" && value !== null) {
+			const props: Record<string, unknown> = {};
+			for (const [propKey, propSchema] of Object.entries(value as Record<string, unknown>)) {
+				props[propKey] = normalizeSchemaForAnthropic(propSchema);
+			}
+			result[key] = props;
+		} else if (key === "items" || key === "additionalProperties" || key === "patternProperties") {
+			// Only recurse if the value is a schema object (not boolean).
+			result[key] = typeof value === "object" && value !== null ? normalizeSchemaForAnthropic(value) : value;
+		} else if (Array.isArray(value)) {
+			result[key] = value.map((v) => normalizeSchemaForAnthropic(v));
+		} else {
+			result[key] = value;
+		}
+	}
+	return result;
+}
+
 function convertTools(
 	tools: Tool[],
 	isOAuthToken: boolean,
@@ -1194,7 +1241,10 @@ function convertTools(
 	if (!tools) return [];
 
 	return tools.map((tool, index) => {
-		const schema = tool.parameters as { properties?: unknown; required?: string[] };
+		const rawSchema = tool.parameters as { properties?: unknown; required?: string[] };
+		// Normalize schemas so Anthropic-compatible models see `additionalProperties`
+		// instead of `patternProperties` regex patterns, which some models mis-handle.
+		const schema = normalizeSchemaForAnthropic(rawSchema) as typeof rawSchema;
 
 		return {
 			name: isOAuthToken ? toClaudeCodeName(tool.name) : tool.name,
